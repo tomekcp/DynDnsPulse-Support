@@ -1,0 +1,55 @@
+# Reminds the owner of reports that are still waiting for a first reply.
+#
+# acknowledge-issue.yml promises a reply within 5 days. Nothing made sure that
+# promise was kept: a report was only noticed when someone happened to look.
+# This runs daily and, once a report has waited 3 days without a comment from
+# the owner, assigns it to the owner. GitHub notifies on assignment, and the
+# customer only sees a neutral "assigned" entry, not an internal reminder.
+#
+# Scheduled workflows in public repos are switched off after 60 days without
+# activity. Each run re-enables this workflow through the API to keep it alive.
+name: Remind of unanswered reports
+
+on:
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+  actions: write
+
+jobs:
+  remind:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const cutoff = Date.now() - 3 * 24 * 60 * 60 * 1000;
+
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              owner, repo, state: 'open', per_page: 100,
+            });
+
+            for (const issue of issues) {
+              if (issue.pull_request) continue;
+              if (issue.author_association === 'OWNER') continue;
+              if (new Date(issue.created_at).getTime() > cutoff) continue;
+              if (issue.assignees.some(a => a.login === owner)) continue;
+
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner, repo, issue_number: issue.number, per_page: 100,
+              });
+              if (comments.some(c => c.user.login === owner)) continue;
+
+              core.notice(`Issue ${issue.number} has no reply after 3 days, assigning ${owner}`);
+              await github.rest.issues.addAssignees({
+                owner, repo, issue_number: issue.number, assignees: [owner],
+              });
+            }
+
+            await github.rest.actions.enableWorkflow({
+              owner, repo, workflow_id: 'reply-reminder.yml',
+            });
